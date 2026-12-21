@@ -83,7 +83,7 @@ Start the web app:
 python web_app.py
 ```
 
-Open [http://127.0.0.1:5000](http://127.0.0.1:5000). The embedding model may be downloaded the first time a document is indexed.
+
 
 ## Local data
 
@@ -97,15 +97,6 @@ These are local runtime data, not source files, and are excluded by `.gitignore`
 
 `main.py` is the separate terminal-based prototype. The browser UI and upload workflow are started with `web_app.py`.
 
-## Contributing
 
-Contributions are welcome. Keep changes focused, preserve context-grounded answers, and avoid committing `.env`, uploaded documents, ChromaDB data, or chat history.
-
-Before submitting a change, run the relevant checks:
-
-```powershell
-python -m compileall -q web_app.py create_database.py main.py
-node --check static/app.js
-```
 
 For behavior changes, test the affected upload, retrieval, conversation, or UI flow. Pull requests should describe the change and include the checks performed; screenshots are helpful for UI updates.
