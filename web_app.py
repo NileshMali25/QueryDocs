@@ -1,0 +1,417 @@
+import json
+import sqlite3
+import uuid
+from contextlib import contextmanager
+from functools import lru_cache
+from pathlib import Path
+
+from dotenv import load_dotenv
+from flask import Flask, jsonify, render_template, request
+from langchain.chat_models import init_chat_model
+from langchain_core.prompts import ChatPromptTemplate
+from werkzeug.utils import secure_filename
+
+from create_database import BASE_DIR, add_document, get_vectorstore
+
+
+load_dotenv()
+
+UPLOAD_DIRECTORY = BASE_DIR / "uploads"
+CHAT_DATABASE = BASE_DIR / "chat_history.sqlite3"
+ALLOWED_EXTENSIONS = {".pdf", ".txt"}
+MAX_UPLOAD_SIZE = 25 * 1024 * 1024
+NO_ANSWER = "I could not find the answer in the document."
+
+app = Flask(__name__)
+app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE
+
+PROMPT = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            """You are a helpful AI assistant.
+
+Use ONLY the provided context to answer the question.
+If the answer is not present in the context, say:
+"I could not find the answer in the document."
+Do not add facts from outside the context.""",
+        ),
+        (
+            "human",
+            """Context:
+{context}
+
+Question:
+{question}""",
+        ),
+    ]
+)
+
+
+@contextmanager
+def database_connection():
+    connection = sqlite3.connect(CHAT_DATABASE, timeout=30)
+    connection.row_factory = sqlite3.Row
+    connection.execute("PRAGMA foreign_keys = ON")
+    try:
+        with connection:
+            yield connection
+    finally:
+        connection.close()
+
+
+def initialize_chat_database():
+    with database_connection() as connection:
+        connection.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS conversations (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                title TEXT NOT NULL DEFAULT 'New chat',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+            );
+
+            CREATE TABLE IF NOT EXISTS messages (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                conversation_id INTEGER NOT NULL,
+                role TEXT NOT NULL CHECK (role IN ('user', 'assistant')),
+                content TEXT NOT NULL,
+                sources TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (conversation_id)
+                    REFERENCES conversations(id) ON DELETE CASCADE
+            );
+            """
+        )
+
+
+@lru_cache(maxsize=1)
+def get_chat_model():
+    return init_chat_model(
+        model="openai/gpt-oss-120b",
+        model_provider="groq",
+    )
+
+
+def get_source_details(document):
+    source = str(document.metadata.get("source") or "Uploaded document")
+    name = Path(source).name or source
+    page_number = document.metadata.get("page")
+    page = page_number + 1 if isinstance(page_number, int) else None
+    return {"name": name, "page": page}
+
+
+def answer_question(question):
+    retriever = get_vectorstore().as_retriever(
+        search_type="mmr",
+        search_kwargs={"k": 4, "fetch_k": 10, "lambda_mult": 0.5},
+    )
+    documents = retriever.invoke(question)
+    if not documents:
+        return NO_ANSWER, []
+
+    context_parts = []
+    sources = []
+    seen_sources = set()
+    for document in documents:
+        source = get_source_details(document)
+        label = source["name"]
+        if source["page"] is not None:
+            label = f"{label}, page {source['page']}"
+        context_parts.append(f"[Source: {label}]\n{document.page_content}")
+
+        source_key = (source["name"], source["page"])
+        if source_key not in seen_sources:
+            seen_sources.add(source_key)
+            sources.append(source)
+
+    prompt = PROMPT.invoke(
+        {
+            "context": "\n\n".join(context_parts),
+            "question": question,
+        }
+    )
+    response = get_chat_model().invoke(prompt)
+    return response.content, sources
+
+
+def row_to_dict(row):
+    return dict(row) if row is not None else None
+
+
+def create_conversation():
+    with database_connection() as connection:
+        cursor = connection.execute(
+            "INSERT INTO conversations (title) VALUES ('New chat')"
+        )
+        conversation = connection.execute(
+            """
+            SELECT id, title, created_at, updated_at
+            FROM conversations WHERE id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+    return row_to_dict(conversation)
+
+
+initialize_chat_database()
+
+
+@app.get("/")
+def home():
+    return render_template("index.html")
+
+
+@app.get("/api/conversations")
+def list_conversations():
+    with database_connection() as connection:
+        conversations = connection.execute(
+            """
+            SELECT id, title, created_at, updated_at
+            FROM conversations
+            ORDER BY updated_at DESC, id DESC
+            """
+        ).fetchall()
+    return jsonify([row_to_dict(row) for row in conversations])
+
+
+@app.post("/api/conversations")
+def new_conversation():
+    return jsonify(create_conversation()), 201
+
+
+@app.delete("/api/conversations/<int:conversation_id>")
+def delete_conversation(conversation_id):
+    with database_connection() as connection:
+        conversation = connection.execute(
+            "SELECT id FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if conversation is None:
+            return jsonify({"error": "Conversation not found."}), 404
+
+        connection.execute(
+            "DELETE FROM messages WHERE conversation_id = ?",
+            (conversation_id,),
+        )
+        connection.execute(
+            "DELETE FROM conversations WHERE id = ?",
+            (conversation_id,),
+        )
+    return jsonify({"deleted": True, "conversation_id": conversation_id})
+
+
+@app.get("/api/conversations/<int:conversation_id>/messages")
+def list_messages(conversation_id):
+    with database_connection() as connection:
+        conversation = connection.execute(
+            "SELECT id FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if conversation is None:
+            return jsonify({"error": "Conversation not found."}), 404
+
+        messages = connection.execute(
+            """
+            SELECT id, role, content, sources, created_at
+            FROM messages
+            WHERE conversation_id = ?
+            ORDER BY id
+            """,
+            (conversation_id,),
+        ).fetchall()
+
+    result = []
+    for message in messages:
+        item = row_to_dict(message)
+        item["sources"] = json.loads(item["sources"])
+        result.append(item)
+    return jsonify(result)
+
+
+@app.post("/api/upload")
+def upload_document():
+    uploaded_file = request.files.get("file")
+    if uploaded_file is None or not uploaded_file.filename:
+        return jsonify({"error": "Choose a PDF or TXT file to upload."}), 400
+
+    filename = secure_filename(uploaded_file.filename)
+    if not filename:
+        return jsonify({"error": "The selected filename is not valid."}), 400
+
+    extension = Path(filename).suffix.lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        return jsonify({"error": "Only PDF and TXT files are supported."}), 400
+
+    conversation_id = request.form.get("conversation_id")
+    if conversation_id:
+        try:
+            conversation_id = int(conversation_id)
+        except ValueError:
+            return jsonify({"error": "Select a valid conversation."}), 400
+
+        with database_connection() as connection:
+            conversation = connection.execute(
+                "SELECT id FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+        if conversation is None:
+            return jsonify({"error": "Conversation not found."}), 404
+
+    UPLOAD_DIRECTORY.mkdir(parents=True, exist_ok=True)
+    stored_path = UPLOAD_DIRECTORY / f"{uuid.uuid4().hex}{extension}"
+    uploaded_file.save(stored_path)
+
+    try:
+        chunk_count = add_document(stored_path, source_name=filename)
+    except ValueError as error:
+        return jsonify({"error": str(error)}), 400
+
+    if conversation_id is None:
+        conversation_id = create_conversation()["id"]
+
+    sources = [{"type": "attachment", "name": filename, "chunk_count": chunk_count}]
+    with database_connection() as connection:
+        conversation = connection.execute(
+            "SELECT title FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        cursor = connection.execute(
+            """
+            INSERT INTO messages (conversation_id, role, content, sources)
+            VALUES (?, 'user', ?, ?)
+            """,
+            (conversation_id, f"Uploaded {filename}", json.dumps(sources)),
+        )
+        if conversation["title"] == "New chat":
+            connection.execute(
+                """
+                UPDATE conversations
+                SET title = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (filename[:48], conversation_id),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE conversations
+                SET updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (conversation_id,),
+            )
+        message = connection.execute(
+            """
+            SELECT id, role, content, sources, created_at
+            FROM messages WHERE id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+
+    result = row_to_dict(message)
+    result["sources"] = json.loads(result["sources"])
+    return jsonify(
+        {
+            "filename": filename,
+            "chunk_count": chunk_count,
+            "conversation_id": conversation_id,
+            "message": result,
+        }
+    ), 201
+
+
+@app.post("/api/chat")
+def chat():
+    payload = request.get_json(silent=True)
+    if not isinstance(payload, dict):
+        return jsonify({"error": "A JSON request body is required."}), 400
+
+    question = payload.get("message")
+    if not isinstance(question, str) or not question.strip():
+        return jsonify({"error": "Enter a message before sending."}), 400
+
+    question = question.strip()
+    if len(question) > 4000:
+        return jsonify({"error": "Messages must be 4,000 characters or fewer."}), 400
+
+    try:
+        conversation_id = int(payload.get("conversation_id"))
+    except (TypeError, ValueError):
+        return jsonify({"error": "Select a valid conversation."}), 400
+
+    with database_connection() as connection:
+        conversation = connection.execute(
+            "SELECT id, title FROM conversations WHERE id = ?",
+            (conversation_id,),
+        ).fetchone()
+        if conversation is None:
+            return jsonify({"error": "Conversation not found."}), 404
+
+        connection.execute(
+            """
+            INSERT INTO messages (conversation_id, role, content)
+            VALUES (?, 'user', ?)
+            """,
+            (conversation_id, question),
+        )
+
+        if conversation["title"] == "New chat":
+            title = question[:48].strip()
+            if len(question) > 48:
+                title = f"{title}..."
+            connection.execute(
+                """
+                UPDATE conversations
+                SET title = ?, updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (title, conversation_id),
+            )
+        else:
+            connection.execute(
+                """
+                UPDATE conversations
+                SET updated_at = CURRENT_TIMESTAMP
+                WHERE id = ?
+                """,
+                (conversation_id,),
+            )
+
+    answer, sources = answer_question(question)
+    with database_connection() as connection:
+        cursor = connection.execute(
+            """
+            INSERT INTO messages (conversation_id, role, content, sources)
+            VALUES (?, 'assistant', ?, ?)
+            """,
+            (conversation_id, answer, json.dumps(sources)),
+        )
+        connection.execute(
+            """
+            UPDATE conversations
+            SET updated_at = CURRENT_TIMESTAMP
+            WHERE id = ?
+            """,
+            (conversation_id,),
+        )
+        message = connection.execute(
+            """
+            SELECT id, role, content, sources, created_at
+            FROM messages WHERE id = ?
+            """,
+            (cursor.lastrowid,),
+        ).fetchone()
+
+    result = row_to_dict(message)
+    result["sources"] = json.loads(result["sources"])
+    return jsonify({"message": result})
+
+
+@app.errorhandler(413)
+def upload_too_large(error):
+    return jsonify({"error": "Files must be 25 MB or smaller."}), error.code
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5000, debug=False)

@@ -1,0 +1,122 @@
+<!doctype html>
+<html lang="en">
+<head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="theme-color" content="#f5f7fb">
+    <title>QueryDocs — RAG Workspace</title>
+    <link rel="icon" type="image/png" href="{{ url_for('static', filename='querydocs-logo.png') }}">
+    <link rel="stylesheet" href="{{ url_for('static', filename='styles.css') }}">
+    <script src="{{ url_for('static', filename='app.js') }}" defer></script>
+</head>
+<body>
+    <div class="app-shell">
+        <aside class="sidebar" id="sidebar">
+            <a class="brand" href="/" aria-label="QueryDocs home">
+                <span class="brand-mark" aria-hidden="true">
+                    <img src="{{ url_for('static', filename='querydocs-logo.png') }}" alt="">
+                </span>
+                <span class="brand-copy"><strong>QueryDocs</strong><small>RAG WORKSPACE</small></span>
+            </a>
+
+            <button class="new-chat-button" id="newChatButton" type="button">
+                <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                    <path d="M10 4v12M4 10h12" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"/>
+                </svg>
+                <span>New conversation</span>
+            </button>
+
+            <section class="sidebar-section" aria-labelledby="knowledgeHeading">
+                <div class="section-heading"><span id="knowledgeHeading">YOUR DOCUMENTS</span></div>
+                <button class="upload-card" id="uploadCard" type="button">
+                    <span class="upload-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" fill="none">
+                            <path d="M12 15V4m0 0L8 8m4-4 4 4M5 14v4a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-4" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                        </svg>
+                    </span>
+                    <span class="upload-copy"><strong>Add a document</strong><small>PDF or TXT · up to 25 MB</small></span>
+                    <span class="upload-arrow" aria-hidden="true">+</span>
+                </button>
+                <input id="fileInput" type="file" accept=".pdf,.txt,application/pdf,text/plain" hidden>
+                <p class="upload-status" id="uploadStatus" aria-live="polite">Original files are not modified.</p>
+            </section>
+
+            <nav class="sidebar-section history-section" aria-labelledby="historyHeading">
+                <div class="section-heading"><span id="historyHeading">RECENT CONVERSATIONS</span></div>
+                <div class="conversation-list" id="conversationList"></div>
+            </nav>
+
+            <div class="sidebar-footer">
+                <span class="footer-mark" aria-hidden="true">✦</span>
+                <span><strong>Answers with context</strong><small>Based on your indexed documents</small></span>
+            </div>
+        </aside>
+        <div class="sidebar-scrim" id="sidebarScrim"></div>
+
+        <main class="main-panel">
+            <header class="topbar">
+                <button class="mobile-menu-button" id="mobileMenuButton" type="button" aria-label="Open navigation">
+                    <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                        <path d="M4 7h16M4 12h16M4 17h16" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"/>
+                    </svg>
+                </button>
+                <div class="topbar-title">
+                    <span class="eyebrow">PERSONAL KNOWLEDGE ASSISTANT</span>
+                    <h1>Ask your documents</h1>
+                </div>
+                <span class="topbar-badge"><span class="status-pulse"></span> RAG assistant</span>
+            </header>
+
+            <section class="chat-layout">
+                <div class="messages" id="messages" aria-live="polite" aria-relevant="additions text">
+                    <div class="welcome-state" id="welcomeState">
+                        <div class="welcome-art" aria-hidden="true">
+                            <span class="art-ring ring-one"></span><span class="art-ring ring-two"></span>
+                            <span class="art-core">
+                                <svg viewBox="0 0 32 32" fill="none">
+                                    <path d="M16 4 27 10v12l-11 6-11-6V10l11-6Z" stroke="currentColor" stroke-width="1.5"/>
+                                    <path d="m11 19 5-10 5 10m-8-2h6" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/>
+                                </svg>
+                            </span>
+                            <span class="art-spark spark-one"></span><span class="art-spark spark-two"></span>
+                        </div>
+                        <p class="welcome-kicker">YOUR RESEARCH, CONNECTED</p>
+                        <h2>What would you like<br>to understand today?</h2>
+                        <p class="welcome-description">Ask a question about your uploaded documents. Get a clear answer grounded in the content you provide.</p>
+                        <div class="suggestion-list" aria-label="Suggested questions">
+                            <button class="suggestion-chip" type="button" data-prompt="Summarize the key ideas in my documents">Summarize the key ideas</button>
+                            <button class="suggestion-chip" type="button" data-prompt="What are the most important concepts in the uploaded material?">Find important concepts</button>
+                            <button class="suggestion-chip" type="button" data-prompt="Explain a topic from my documents in simple terms">Explain a topic simply</button>
+                        </div>
+                    </div>
+                </div>
+
+                <div class="composer-area">
+                    <form class="composer" id="chatForm">
+                        <label class="sr-only" for="queryInput">Ask a question about your documents</label>
+                        <textarea id="queryInput" rows="1" maxlength="4000" placeholder="Ask anything about your documents..." required></textarea>
+                        <div class="composer-actions">
+                            <div class="composer-left">
+                                <button class="attach-button" id="chatUploadButton" type="button" aria-label="Add a document">
+                                    <svg viewBox="0 0 20 20" fill="none" aria-hidden="true">
+                                        <path d="m7.2 10.8 4.9-4.9a2.1 2.1 0 0 1 3 3l-6.4 6.4a3.5 3.5 0 0 1-4.9-4.9l6.4-6.4" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"/>
+                                    </svg>
+                                    <span>Add document</span>
+                                </button>
+                                <span class="composer-hint"><span class="hint-dot"></span> Answers grounded in your sources</span>
+                            </div>
+                            <button class="send-button" id="sendButton" type="submit" aria-label="Send message" disabled>
+                                <svg viewBox="0 0 24 24" fill="none" aria-hidden="true">
+                                    <path d="M5 12h14m-6-6 6 6-6 6" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+                                </svg>
+                            </button>
+                        </div>
+                    </form>
+                    <p class="keyboard-hint">Press <kbd>Enter</kbd> to send <span>·</span> <kbd>Shift + Enter</kbd> for a new line</p>
+                </div>
+            </section>
+        </main>
+    </div>
+    <div class="toast" id="toast" role="status" aria-live="polite"></div>
+</body>
+</html>

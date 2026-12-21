@@ -1,0 +1,37 @@
+
+# LangChain framework
+langchain
+langchain-core
+langchain-community
+langchain-text-splitters
+
+# Groq LLM
+langchain-groq
+groq
+
+# Hugging Face Embeddings
+langchain-huggingface
+sentence-transformers
+transformers
+torch
+
+# Vector Database
+langchain-chroma
+faiss-cpu
+
+# PDF Processing
+pypdf
+fonttools
+
+# HTML Processing
+beautifulsoup4
+
+# Environment Variables
+python-dotenv
+
+# Frontend
+Flask
+streamlit
+
+# Utilities
+numpy
