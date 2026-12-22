@@ -85,6 +85,16 @@ python web_app.py
 
 
 
+## Render deployment
+
+Configure the Render start command as:
+
+```text
+gunicorn web_app:app --bind 0.0.0.0:$PORT
+```
+
+Set `GROQ_API_KEY` in the Render environment. The app also reads `PORT` automatically when starting with `python web_app.py`.
+
 ## Local data
 
 The app keeps runtime data in the project directory:
