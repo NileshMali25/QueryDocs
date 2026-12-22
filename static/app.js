@@ -328,6 +328,23 @@ function uploadWithProgress(formData) {
     });
 }
 
+async function waitForUpload(jobId) {
+    while (true) {
+        const job = await requestJson(`/api/uploads/${encodeURIComponent(jobId)}`);
+        if (job.status === "completed") {
+            return job.result;
+        }
+        if (job.status === "failed") {
+            throw new Error(job.error || "Document indexing failed.");
+        }
+
+        uploadStatus.textContent = job.status === "queued"
+            ? "File received. Waiting for the indexer…"
+            : "Extracting and indexing the document…";
+        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+    }
+}
+
 async function openConversation(conversationId) {
     activeConversationId = Number(conversationId);
     closeSidebar();
@@ -430,7 +447,8 @@ async function uploadDocument(file) {
     uploadStatus.textContent = "Uploading file…";
 
     try {
-        const result = await uploadWithProgress(formData);
+        const job = await uploadWithProgress(formData);
+        const result = await waitForUpload(job.job_id);
         activeConversationId = Number(result.conversation_id);
         appendMessage(result.message);
         uploadStatus.classList.add("is-success");

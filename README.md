@@ -29,10 +29,10 @@ QueryDocs is a local Retrieval-Augmented Generation (RAG) app for asking questio
 PDF/TXT upload
       |
       v
-Flask validates the file and stores an app-owned copy in uploads/
+Flask validates the file, stores an app-owned copy in uploads/, and queues an indexing job
       |
       v
-PyPDFLoader or TextLoader
+Background indexer: PyPDFLoader or TextLoader
       |
       v
 RecursiveCharacterTextSplitter (1,000-character chunks, 200 overlap)
@@ -42,6 +42,9 @@ Hugging Face embeddings
       |
       v
 Persistent ChromaDB collection
+
+The upload request returns after the job is queued. The browser polls for completion while
+the background indexer extracts, splits, embeds, and stores the document.
 
 User question
       |
@@ -60,7 +63,7 @@ Answer and source details saved to SQLite and shown in the UI
 
 The prompt instructs the model to answer only from retrieved context and to say when the answer is not present. Retrieved PDF page numbers are included in source details where available.
 
-Document indexing runs synchronously during upload. The first upload can take longer while the embedding model is downloaded and initialized; larger documents take longer because each text chunk must be embedded before the upload completes.
+Document indexing runs in a background thread so long embedding work does not hold the upload request open. The first upload can take longer while the embedding model is downloaded and initialized; larger documents take longer because each text chunk must be embedded. Upload job status is stored in the chat-history SQLite database.
 
 ## Run locally
 
@@ -92,10 +95,10 @@ python web_app.py
 Configure the Render start command as:
 
 ```text
-gunicorn web_app:app --bind 0.0.0.0:$PORT
+gunicorn web_app:app --bind 0.0.0.0:$PORT --workers 1 --timeout 300
 ```
 
-Set `GROQ_API_KEY` in the Render environment. The app also reads `PORT` automatically when starting with `python web_app.py`.
+Set `GROQ_API_KEY` in the Render environment. Keep one Gunicorn worker because the background indexer runs inside the web process. The app also reads `PORT` automatically when starting with `python web_app.py`.
 
 ## Local data
 

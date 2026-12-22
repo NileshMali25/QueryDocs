@@ -2,6 +2,7 @@ import json
 import os
 import sqlite3
 import uuid
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from functools import lru_cache
 from pathlib import Path
@@ -25,6 +26,10 @@ NO_ANSWER = "I could not find the answer in the document."
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE
+UPLOAD_EXECUTOR = ThreadPoolExecutor(
+    max_workers=1,
+    thread_name_prefix="document-indexer",
+)
 
 PROMPT = ChatPromptTemplate.from_messages(
     [
@@ -82,8 +87,44 @@ def initialize_chat_database():
                 FOREIGN KEY (conversation_id)
                     REFERENCES conversations(id) ON DELETE CASCADE
             );
+
+            CREATE TABLE IF NOT EXISTS upload_jobs (
+                id TEXT PRIMARY KEY,
+                conversation_id INTEGER,
+                filename TEXT NOT NULL,
+                file_path TEXT NOT NULL,
+                status TEXT NOT NULL
+                    CHECK (status IN ('queued', 'processing', 'completed', 'failed')),
+                result_json TEXT,
+                error TEXT,
+                created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+                FOREIGN KEY (conversation_id)
+                    REFERENCES conversations(id) ON DELETE CASCADE
+            );
             """
         )
+        interrupted_jobs = connection.execute(
+            """
+            SELECT file_path FROM upload_jobs
+            WHERE status IN ('queued', 'processing')
+            """
+        ).fetchall()
+        connection.execute(
+            """
+            UPDATE upload_jobs
+            SET status = 'failed',
+                error = 'The server restarted before indexing finished. Please upload again.'
+            WHERE status IN ('queued', 'processing')
+            """
+        )
+
+    for job in interrupted_jobs:
+        try:
+            Path(job["file_path"]).unlink(missing_ok=True)
+        except OSError:
+            app.logger.exception(
+                "Could not remove interrupted upload %s", job["file_path"]
+            )
 
 
 @lru_cache(maxsize=1)
@@ -153,6 +194,117 @@ def create_conversation():
             (cursor.lastrowid,),
         ).fetchone()
     return row_to_dict(conversation)
+
+
+def fail_upload_job(job_id, error):
+    with database_connection() as connection:
+        connection.execute(
+            "UPDATE upload_jobs SET status = 'failed', error = ? WHERE id = ?",
+            (error, job_id),
+        )
+
+
+def process_upload_job(job_id, stored_path, filename, conversation_id):
+    indexed = False
+    try:
+        with database_connection() as connection:
+            connection.execute(
+                "UPDATE upload_jobs SET status = 'processing' WHERE id = ?",
+                (job_id,),
+            )
+
+        chunk_count = add_document(stored_path, source_name=filename)
+        indexed = True
+        if conversation_id is None:
+            conversation_id = create_conversation()["id"]
+
+        sources = [
+            {"type": "attachment", "name": filename, "chunk_count": chunk_count}
+        ]
+        with database_connection() as connection:
+            conversation = connection.execute(
+                "SELECT title FROM conversations WHERE id = ?",
+                (conversation_id,),
+            ).fetchone()
+            if conversation is None:
+                raise ValueError("Conversation not found.")
+
+            cursor = connection.execute(
+                """
+                INSERT INTO messages (conversation_id, role, content, sources)
+                VALUES (?, 'user', ?, ?)
+                """,
+                (conversation_id, f"Uploaded {filename}", json.dumps(sources)),
+            )
+            if conversation["title"] == "New chat":
+                connection.execute(
+                    """
+                    UPDATE conversations
+                    SET title = ?, updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (filename[:48], conversation_id),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE conversations
+                    SET updated_at = CURRENT_TIMESTAMP
+                    WHERE id = ?
+                    """,
+                    (conversation_id,),
+                )
+            message = connection.execute(
+                """
+                SELECT id, role, content, sources, created_at
+                FROM messages WHERE id = ?
+                """,
+                (cursor.lastrowid,),
+            ).fetchone()
+
+            result = row_to_dict(message)
+            result["sources"] = json.loads(result["sources"])
+            connection.execute(
+                """
+                UPDATE upload_jobs
+                SET status = 'completed', result_json = ?, error = NULL
+                WHERE id = ?
+                """,
+                (
+                    json.dumps(
+                        {
+                            "filename": filename,
+                            "chunk_count": chunk_count,
+                            "conversation_id": conversation_id,
+                            "message": result,
+                        }
+                    ),
+                    job_id,
+                ),
+            )
+    except ValueError as error:
+        fail_upload_job(job_id, str(error))
+    except Exception:
+        app.logger.exception(
+            "Document upload job %s failed while indexing %s", job_id, filename
+        )
+        fail_upload_job(
+            job_id,
+            "Document indexing failed. Check the service logs and try again.",
+        )
+    finally:
+        if not indexed:
+            try:
+                stored_path.unlink(missing_ok=True)
+            except OSError:
+                app.logger.exception("Could not remove failed upload %s", stored_path)
+
+
+def log_upload_job_exception(future):
+    try:
+        future.result()
+    except Exception:
+        app.logger.exception("Document upload background worker failed")
 
 
 initialize_chat_database()
@@ -262,69 +414,60 @@ def upload_document():
     UPLOAD_DIRECTORY.mkdir(parents=True, exist_ok=True)
     stored_path = UPLOAD_DIRECTORY / f"{uuid.uuid4().hex}{extension}"
     uploaded_file.save(stored_path)
+    job_id = uuid.uuid4().hex
 
-    indexed = False
     try:
-        chunk_count = add_document(stored_path, source_name=filename)
-        indexed = True
-    except ValueError as error:
-        return jsonify({"error": str(error)}), 400
-    finally:
-        if not indexed:
-            stored_path.unlink(missing_ok=True)
+        with database_connection() as connection:
+            connection.execute(
+                """
+                INSERT INTO upload_jobs (
+                    id, conversation_id, filename, file_path, status
+                )
+                VALUES (?, ?, ?, ?, 'queued')
+                """,
+                (job_id, conversation_id, filename, str(stored_path)),
+            )
+    except sqlite3.Error:
+        stored_path.unlink(missing_ok=True)
+        raise
 
-    if conversation_id is None:
-        conversation_id = create_conversation()["id"]
-
-    sources = [{"type": "attachment", "name": filename, "chunk_count": chunk_count}]
-    with database_connection() as connection:
-        conversation = connection.execute(
-            "SELECT title FROM conversations WHERE id = ?",
-            (conversation_id,),
-        ).fetchone()
-        cursor = connection.execute(
-            """
-            INSERT INTO messages (conversation_id, role, content, sources)
-            VALUES (?, 'user', ?, ?)
-            """,
-            (conversation_id, f"Uploaded {filename}", json.dumps(sources)),
+    try:
+        future = UPLOAD_EXECUTOR.submit(
+            process_upload_job, job_id, stored_path, filename, conversation_id
         )
-        if conversation["title"] == "New chat":
-            connection.execute(
-                """
-                UPDATE conversations
-                SET title = ?, updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (filename[:48], conversation_id),
-            )
-        else:
-            connection.execute(
-                """
-                UPDATE conversations
-                SET updated_at = CURRENT_TIMESTAMP
-                WHERE id = ?
-                """,
-                (conversation_id,),
-            )
-        message = connection.execute(
+    except RuntimeError:
+        app.logger.exception("Could not queue document upload job %s", job_id)
+        fail_upload_job(job_id, "Upload processing is unavailable. Please try again.")
+        stored_path.unlink(missing_ok=True)
+        return (
+            jsonify({"error": "Upload processing is unavailable. Please try again."}),
+            503,
+        )
+
+    future.add_done_callback(log_upload_job_exception)
+    return jsonify({"job_id": job_id}), 202
+
+
+@app.get("/api/uploads/<job_id>")
+def get_upload_job_status(job_id):
+    with database_connection() as connection:
+        job = connection.execute(
             """
-            SELECT id, role, content, sources, created_at
-            FROM messages WHERE id = ?
+            SELECT status, result_json, error
+            FROM upload_jobs WHERE id = ?
             """,
-            (cursor.lastrowid,),
+            (job_id,),
         ).fetchone()
 
-    result = row_to_dict(message)
-    result["sources"] = json.loads(result["sources"])
-    return jsonify(
-        {
-            "filename": filename,
-            "chunk_count": chunk_count,
-            "conversation_id": conversation_id,
-            "message": result,
-        }
-    ), 201
+    if job is None:
+        return jsonify({"error": "Upload job not found."}), 404
+
+    response = {"status": job["status"]}
+    if job["status"] == "completed":
+        response["result"] = json.loads(job["result_json"])
+    elif job["status"] == "failed":
+        response["error"] = job["error"]
+    return jsonify(response)
 
 
 @app.post("/api/chat")
