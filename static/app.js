@@ -16,6 +16,7 @@ const mobileMenuButton = document.getElementById("mobileMenuButton");
 
 let activeConversationId = null;
 let sending = false;
+let uploading = false;
 let toastTimer;
 
 async function requestJson(url, options = {}) {
@@ -289,6 +290,44 @@ function appendTypingIndicator() {
     return row;
 }
 
+function uploadWithProgress(formData) {
+    return new Promise((resolve, reject) => {
+        const xhr = new XMLHttpRequest();
+        xhr.open("POST", "/api/upload");
+        xhr.upload.addEventListener("progress", (event) => {
+            if (event.lengthComputable) {
+                const percent = Math.round((event.loaded / event.total) * 100);
+                uploadStatus.textContent = `Uploading file… ${percent}%`;
+            }
+        });
+        xhr.upload.addEventListener("load", () => {
+            uploadStatus.textContent =
+                "File sent. Extracting and indexing… first upload may take longer while the embedding model loads.";
+        });
+        xhr.addEventListener("load", () => {
+            let data = {};
+            try {
+                data = JSON.parse(xhr.responseText);
+            } catch {
+                data = {};
+            }
+
+            if (xhr.status < 200 || xhr.status >= 300) {
+                reject(new Error(data.error || `Request failed (${xhr.status}).`));
+                return;
+            }
+            resolve(data);
+        });
+        xhr.addEventListener("error", () => {
+            reject(new Error("Network error while uploading the document."));
+        });
+        xhr.addEventListener("abort", () => {
+            reject(new Error("Upload was canceled."));
+        });
+        xhr.send(formData);
+    });
+}
+
 async function openConversation(conversationId) {
     activeConversationId = Number(conversationId);
     closeSidebar();
@@ -371,7 +410,7 @@ async function sendMessage(text) {
 }
 
 async function uploadDocument(file) {
-    if (!file) return;
+    if (!file || uploading) return;
     const extension = file.name.split(".").pop().toLowerCase();
     if (!["pdf", "txt"].includes(extension)) {
         showToast("Choose a PDF or TXT file.", true);
@@ -383,15 +422,15 @@ async function uploadDocument(file) {
     if (activeConversationId !== null) {
         formData.append("conversation_id", String(activeConversationId));
     }
+    uploading = true;
     uploadCard.disabled = true;
+    chatUploadButton.disabled = true;
+    fileInput.disabled = true;
     uploadStatus.className = "upload-status";
-    uploadStatus.textContent = `Adding ${file.name} to your knowledge base…`;
+    uploadStatus.textContent = "Uploading file…";
 
     try {
-        const result = await requestJson("/api/upload", {
-            method: "POST",
-            body: formData,
-        });
+        const result = await uploadWithProgress(formData);
         activeConversationId = Number(result.conversation_id);
         appendMessage(result.message);
         uploadStatus.classList.add("is-success");
@@ -407,7 +446,10 @@ async function uploadDocument(file) {
         uploadStatus.textContent = error.message;
         showToast(error.message, true);
     } finally {
+        uploading = false;
         uploadCard.disabled = false;
+        chatUploadButton.disabled = false;
+        fileInput.disabled = false;
         fileInput.value = "";
     }
 }

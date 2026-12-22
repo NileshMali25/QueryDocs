@@ -263,10 +263,15 @@ def upload_document():
     stored_path = UPLOAD_DIRECTORY / f"{uuid.uuid4().hex}{extension}"
     uploaded_file.save(stored_path)
 
+    indexed = False
     try:
         chunk_count = add_document(stored_path, source_name=filename)
+        indexed = True
     except ValueError as error:
         return jsonify({"error": str(error)}), 400
+    finally:
+        if not indexed:
+            stored_path.unlink(missing_ok=True)
 
     if conversation_id is None:
         conversation_id = create_conversation()["id"]

@@ -60,6 +60,8 @@ Answer and source details saved to SQLite and shown in the UI
 
 The prompt instructs the model to answer only from retrieved context and to say when the answer is not present. Retrieved PDF page numbers are included in source details where available.
 
+Document indexing runs synchronously during upload. The first upload can take longer while the embedding model is downloaded and initialized; larger documents take longer because each text chunk must be embedded before the upload completes.
+
 ## Run locally
 
 Use Python 3.10 or newer.
