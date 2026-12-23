@@ -60,7 +60,7 @@ def get_vectorstore() -> Chroma:
         return _create_vectorstore()
 
 
-def _load_pdf_documents(file_path: Path, source: str) -> list[Document]:
+def _iter_pdf_documents(file_path: Path, source: str):
     try:
         reader = PdfReader(str(file_path))
     except Exception as error:
@@ -78,23 +78,19 @@ def _load_pdf_documents(file_path: Path, source: str) -> list[Document]:
                 "This PDF is password-protected and cannot be indexed."
             )
 
-    documents: list[Document] = []
     for page_index, page in enumerate(reader.pages):
         try:
             text = (page.extract_text() or "").strip()
         except Exception:
             text = ""
         if text:
-            documents.append(
-                Document(
-                    page_content=text,
-                    metadata={"source": source, "page": page_index},
-                )
+            yield Document(
+                page_content=text,
+                metadata={"source": source, "page": page_index},
             )
-    return documents
 
 
-def _load_text_documents(file_path: Path, source: str) -> list[Document]:
+def _iter_text_documents(file_path: Path, source: str):
     raw_bytes = file_path.read_bytes()
     text = None
     for encoding in ("utf-8-sig", "utf-8", "cp1252", "latin-1"):
@@ -104,9 +100,8 @@ def _load_text_documents(file_path: Path, source: str) -> list[Document]:
         except UnicodeDecodeError:
             continue
 
-    if text is None or not text.strip():
-        return []
-    return [Document(page_content=text, metadata={"source": source})]
+    if text is not None and text.strip():
+        yield Document(page_content=text, metadata={"source": source})
 
 
 def add_document(file_path, source_name=None) -> int:
@@ -117,33 +112,40 @@ def add_document(file_path, source_name=None) -> int:
     source = source_name or file_path.name
     extension = file_path.suffix.lower()
     if extension == ".pdf":
-        documents = _load_pdf_documents(file_path, source)
+        document_stream = _iter_pdf_documents(file_path, source)
     elif extension == ".txt":
-        documents = _load_text_documents(file_path, source)
+        document_stream = _iter_text_documents(file_path, source)
     else:
         raise ValueError("Only PDF and TXT files are supported.")
-
-    if not documents:
-        raise ValueError("No readable text was found in the selected document.")
 
     splitter = RecursiveCharacterTextSplitter(
         chunk_size=1000,
         chunk_overlap=200,
     )
-    chunks = splitter.split_documents(documents)
-    chunks = [chunk for chunk in chunks if chunk.page_content.strip()]
-    if not chunks:
-        raise ValueError("No readable text was found in the selected document.")
-
-    del documents
     vectorstore = get_vectorstore()
-    for start in range(0, len(chunks), INDEX_BATCH_SIZE):
-        batch = chunks[start : start + INDEX_BATCH_SIZE]
+    batch: list[Document] = []
+    total_chunks = 0
+
+    for document in document_stream:
+        for chunk in splitter.split_documents([document]):
+            if not chunk.page_content.strip():
+                continue
+            batch.append(chunk)
+            if len(batch) >= INDEX_BATCH_SIZE:
+                with _vectorstore_lock:
+                    vectorstore.add_documents(batch)
+                total_chunks += len(batch)
+                batch.clear()
+
+    if batch:
         with _vectorstore_lock:
             vectorstore.add_documents(batch)
+        total_chunks += len(batch)
+        batch.clear()
 
-    total_chunks = len(chunks)
-    del chunks
+    if total_chunks == 0:
+        raise ValueError("No readable text was found in the selected document.")
+
     gc.collect()
     return total_chunks
 

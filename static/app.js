@@ -21,7 +21,7 @@ let uploading = false;
 let toastTimer;
 
 const UPLOAD_POLL_INTERVAL_MS = 1500;
-const UPLOAD_MAX_WAIT_MS = 10 * 60 * 1000;
+const UPLOAD_MAX_WAIT_MS = 20 * 60 * 1000;
 const UPLOAD_MAX_TRANSIENT_ERRORS = 5;
 
 async function requestJson(url, options = {}) {

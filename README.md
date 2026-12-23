@@ -4,7 +4,7 @@ QueryDocs is a Retrieval-Augmented Generation (RAG) web app for asking questions
 
 ## Features
 
-- Upload PDF or TXT documents from the sidebar or chat composer (up to 25 MB).
+- Upload PDF or TXT documents from the sidebar or chat composer (up to 100 MB).
 - Ask questions grounded in the uploaded documents.
 - View source document names and PDF page numbers with answers.
 - Keep chat history across restarts in a local SQLite database (WAL mode for concurrent access).

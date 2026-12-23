@@ -10,10 +10,12 @@ langchain-groq
 groq
 
 # Vector database & ONNX embeddings (all-MiniLM-L6-v2, 384-dim)
+# Pin tokenizers <1.0 because chromadb's ONNXMiniLM_L6_V2 uses enable_truncation/enable_padding,
+# which were removed in tokenizers 1.0.0.
 langchain-chroma
-chromadb
-onnxruntime
-tokenizers
+chromadb>=1.0,<2.0
+onnxruntime>=1.19
+tokenizers>=0.20,<1.0
 numpy
 
 # PDF processing

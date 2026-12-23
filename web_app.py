@@ -23,7 +23,7 @@ load_dotenv(BASE_DIR / ".env")
 UPLOAD_DIRECTORY = BASE_DIR / "uploads"
 CHAT_DATABASE = BASE_DIR / "chat_history.sqlite3"
 ALLOWED_EXTENSIONS = {".pdf", ".txt"}
-MAX_UPLOAD_SIZE = 25 * 1024 * 1024
+MAX_UPLOAD_SIZE = 100 * 1024 * 1024
 NO_ANSWER = "I could not find the answer in the document."
 MODEL_NAME = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
@@ -654,7 +654,7 @@ def chat():
 
 @app.errorhandler(413)
 def upload_too_large(error):
-    return jsonify({"error": "Files must be 25 MB or smaller."}), error.code
+    return jsonify({"error": "Files must be 100 MB or smaller."}), error.code
 
 
 @app.errorhandler(HTTPException)
