@@ -1,5 +1,5 @@
 # QueryDocs
-
+#live Demo-https://querydocs-6mce.onrender.com/
 QueryDocs is a Retrieval-Augmented Generation (RAG) web app for asking questions about PDF and TXT documents. It combines a Flask web app, a persistent Chroma vector store, and a chat interface with saved conversations.
 
 ## Features
