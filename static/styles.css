@@ -37,7 +37,9 @@ a:focus-visible {
 
 .app-shell {
     display: flex;
-    min-height: 100vh;
+    height: 100vh;
+    height: 100dvh;
+    overflow: hidden;
 }
 
 .sidebar {
@@ -45,7 +47,7 @@ a:focus-visible {
     display: flex;
     flex: 0 0 278px;
     flex-direction: column;
-    min-height: 100vh;
+    height: 100%;
     padding: 26px 18px 17px;
     overflow: hidden;
     background: radial-gradient(ellipse at 18% 0, rgba(89, 119, 207, 0.18), transparent 35%), var(--navy);
@@ -392,7 +394,8 @@ a:focus-visible {
     flex: 1;
     flex-direction: column;
     min-width: 0;
-    min-height: 100vh;
+    height: 100%;
+    overflow: hidden;
     background: radial-gradient(ellipse at 64% 0, rgba(225, 232, 255, 0.38), transparent 34%), var(--canvas);
 }
 
@@ -1007,7 +1010,7 @@ kbd {
     .topbar-title { flex: 1; }
     .topbar-badge { gap: 6px; padding: 7px 8px; font-size: 9px; }
     .topbar h1 { font-size: 16px; }
-    .chat-layout { min-height: calc(100dvh - 78px); padding: 12px 13px 14px; }
+    .chat-layout { min-height: 0; padding: 12px 13px 14px; }
     .messages { padding-right: 3px; padding-left: 3px; }
     .welcome-state { min-height: 390px; }
     .welcome-description { max-width: 370px; }

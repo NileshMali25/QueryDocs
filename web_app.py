@@ -1,3 +1,4 @@
+import gc
 import json
 import os
 import sqlite3
@@ -9,20 +10,22 @@ from pathlib import Path
 
 from dotenv import load_dotenv
 from flask import Flask, jsonify, render_template, request
-from langchain.chat_models import init_chat_model
 from langchain_core.prompts import ChatPromptTemplate
+from langchain_groq import ChatGroq
+from werkzeug.exceptions import HTTPException
 from werkzeug.utils import secure_filename
 
-from create_database import BASE_DIR, add_document, get_vectorstore
+from create_database import BASE_DIR, _vectorstore_lock, add_document, get_vectorstore
 
 
-load_dotenv()
+load_dotenv(BASE_DIR / ".env")
 
 UPLOAD_DIRECTORY = BASE_DIR / "uploads"
 CHAT_DATABASE = BASE_DIR / "chat_history.sqlite3"
 ALLOWED_EXTENSIONS = {".pdf", ".txt"}
 MAX_UPLOAD_SIZE = 25 * 1024 * 1024
 NO_ANSWER = "I could not find the answer in the document."
+MODEL_NAME = os.environ.get("GROQ_MODEL", "openai/gpt-oss-120b")
 
 app = Flask(__name__)
 app.config["MAX_CONTENT_LENGTH"] = MAX_UPLOAD_SIZE
@@ -54,11 +57,16 @@ Question:
 )
 
 
+class ConfigurationError(RuntimeError):
+    """Raised when a required runtime setting such as GROQ_API_KEY is missing."""
+
+
 @contextmanager
 def database_connection():
     connection = sqlite3.connect(CHAT_DATABASE, timeout=30)
     connection.row_factory = sqlite3.Row
     connection.execute("PRAGMA foreign_keys = ON")
+    connection.execute("PRAGMA busy_timeout = 30000")
     try:
         with connection:
             yield connection
@@ -67,7 +75,9 @@ def database_connection():
 
 
 def initialize_chat_database():
+    CHAT_DATABASE.parent.mkdir(parents=True, exist_ok=True)
     with database_connection() as connection:
+        connection.execute("PRAGMA journal_mode = WAL")
         connection.executescript(
             """
             CREATE TABLE IF NOT EXISTS conversations (
@@ -127,12 +137,54 @@ def initialize_chat_database():
             )
 
 
+def _normalize_upload_filename(raw_filename: str) -> tuple[str | None, str | None]:
+    original_name = Path(raw_filename).name
+    extension = Path(original_name).suffix.lower()
+    if extension not in ALLOWED_EXTENSIONS:
+        return None, None
+
+    cleaned = secure_filename(original_name)
+    if not cleaned:
+        return f"document{extension}", extension
+
+    cleaned_path = Path(cleaned)
+    if cleaned_path.suffix.lower() != extension:
+        stem = cleaned_path.stem.strip("._-") or "document"
+        if stem.lower() == extension.lstrip("."):
+            stem = "document"
+        cleaned = f"{stem}{extension}"
+    return cleaned, extension
+
+
+def _extract_response_text(content) -> str:
+    if isinstance(content, str):
+        return content
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, str):
+                parts.append(item)
+            elif isinstance(item, dict) and isinstance(item.get("text"), str):
+                parts.append(item["text"])
+        return "".join(parts).strip()
+    return str(content or "")
+
+
 @lru_cache(maxsize=1)
-def get_chat_model():
-    return init_chat_model(
-        model="openai/gpt-oss-120b",
-        model_provider="groq",
+def _build_chat_model(api_key: str, model_name: str):
+    return ChatGroq(
+        model=model_name,
+        api_key=api_key,
     )
+
+
+def get_chat_model():
+    api_key = (os.environ.get("GROQ_API_KEY") or "").strip()
+    if not api_key:
+        raise ConfigurationError(
+            "GROQ_API_KEY is not configured on the server. Add it in your environment variables and redeploy."
+        )
+    return _build_chat_model(api_key, MODEL_NAME)
 
 
 def get_source_details(document):
@@ -144,11 +196,16 @@ def get_source_details(document):
 
 
 def answer_question(question):
-    retriever = get_vectorstore().as_retriever(
-        search_type="mmr",
-        search_kwargs={"k": 4, "fetch_k": 10, "lambda_mult": 0.5},
-    )
-    documents = retriever.invoke(question)
+    vectorstore = get_vectorstore()
+    with _vectorstore_lock:
+        if vectorstore._collection.count() == 0:
+            return NO_ANSWER, []
+        retriever = vectorstore.as_retriever(
+            search_type="mmr",
+            search_kwargs={"k": 4, "fetch_k": 10, "lambda_mult": 0.5},
+        )
+        documents = retriever.invoke(question)
+
     if not documents:
         return NO_ANSWER, []
 
@@ -174,11 +231,19 @@ def answer_question(question):
         }
     )
     response = get_chat_model().invoke(prompt)
-    return response.content, sources
+    return _extract_response_text(response.content) or NO_ANSWER, sources
 
 
 def row_to_dict(row):
     return dict(row) if row is not None else None
+
+
+def conversation_exists(connection, conversation_id: int) -> bool:
+    row = connection.execute(
+        "SELECT 1 FROM conversations WHERE id = ?",
+        (conversation_id,),
+    ).fetchone()
+    return row is not None
 
 
 def create_conversation():
@@ -208,6 +273,10 @@ def process_upload_job(job_id, stored_path, filename, conversation_id):
     indexed = False
     try:
         with database_connection() as connection:
+            if conversation_id is not None and not conversation_exists(
+                connection, conversation_id
+            ):
+                raise ValueError("Conversation was deleted before indexing started.")
             connection.execute(
                 "UPDATE upload_jobs SET status = 'processing' WHERE id = ?",
                 (job_id,),
@@ -215,8 +284,10 @@ def process_upload_job(job_id, stored_path, filename, conversation_id):
 
         chunk_count = add_document(stored_path, source_name=filename)
         indexed = True
-        if conversation_id is None:
-            conversation_id = create_conversation()["id"]
+
+        target_conversation_id = conversation_id
+        if target_conversation_id is None:
+            target_conversation_id = create_conversation()["id"]
 
         sources = [
             {"type": "attachment", "name": filename, "chunk_count": chunk_count}
@@ -224,17 +295,17 @@ def process_upload_job(job_id, stored_path, filename, conversation_id):
         with database_connection() as connection:
             conversation = connection.execute(
                 "SELECT title FROM conversations WHERE id = ?",
-                (conversation_id,),
+                (target_conversation_id,),
             ).fetchone()
             if conversation is None:
-                raise ValueError("Conversation not found.")
+                raise ValueError("Conversation was deleted before indexing finished.")
 
             cursor = connection.execute(
                 """
                 INSERT INTO messages (conversation_id, role, content, sources)
                 VALUES (?, 'user', ?, ?)
                 """,
-                (conversation_id, f"Uploaded {filename}", json.dumps(sources)),
+                (target_conversation_id, f"Uploaded {filename}", json.dumps(sources)),
             )
             if conversation["title"] == "New chat":
                 connection.execute(
@@ -243,7 +314,7 @@ def process_upload_job(job_id, stored_path, filename, conversation_id):
                     SET title = ?, updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     """,
-                    (filename[:48], conversation_id),
+                    (filename[:48], target_conversation_id),
                 )
             else:
                 connection.execute(
@@ -252,7 +323,7 @@ def process_upload_job(job_id, stored_path, filename, conversation_id):
                     SET updated_at = CURRENT_TIMESTAMP
                     WHERE id = ?
                     """,
-                    (conversation_id,),
+                    (target_conversation_id,),
                 )
             message = connection.execute(
                 """
@@ -267,15 +338,19 @@ def process_upload_job(job_id, stored_path, filename, conversation_id):
             connection.execute(
                 """
                 UPDATE upload_jobs
-                SET status = 'completed', result_json = ?, error = NULL
+                SET status = 'completed',
+                    conversation_id = ?,
+                    result_json = ?,
+                    error = NULL
                 WHERE id = ?
                 """,
                 (
+                    target_conversation_id,
                     json.dumps(
                         {
                             "filename": filename,
                             "chunk_count": chunk_count,
-                            "conversation_id": conversation_id,
+                            "conversation_id": target_conversation_id,
                             "message": result,
                         }
                     ),
@@ -298,6 +373,7 @@ def process_upload_job(job_id, stored_path, filename, conversation_id):
                 stored_path.unlink(missing_ok=True)
             except OSError:
                 app.logger.exception("Could not remove failed upload %s", stored_path)
+        gc.collect()
 
 
 def log_upload_job_exception(future):
@@ -307,12 +383,34 @@ def log_upload_job_exception(future):
         app.logger.exception("Document upload background worker failed")
 
 
+def parse_conversation_id(value) -> int | None:
+    if isinstance(value, bool) or value is None:
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    if isinstance(value, str):
+        stripped = value.strip()
+        if not stripped:
+            return None
+        try:
+            parsed = int(stripped)
+        except ValueError:
+            return None
+        return parsed if parsed > 0 else None
+    return None
+
+
 initialize_chat_database()
 
 
 @app.get("/")
 def home():
     return render_template("index.html")
+
+
+@app.get("/health")
+def health():
+    return jsonify({"status": "ok"})
 
 
 @app.get("/api/conversations")
@@ -336,11 +434,7 @@ def new_conversation():
 @app.delete("/api/conversations/<int:conversation_id>")
 def delete_conversation(conversation_id):
     with database_connection() as connection:
-        conversation = connection.execute(
-            "SELECT id FROM conversations WHERE id = ?",
-            (conversation_id,),
-        ).fetchone()
-        if conversation is None:
+        if not conversation_exists(connection, conversation_id):
             return jsonify({"error": "Conversation not found."}), 404
 
         connection.execute(
@@ -357,11 +451,7 @@ def delete_conversation(conversation_id):
 @app.get("/api/conversations/<int:conversation_id>/messages")
 def list_messages(conversation_id):
     with database_connection() as connection:
-        conversation = connection.execute(
-            "SELECT id FROM conversations WHERE id = ?",
-            (conversation_id,),
-        ).fetchone()
-        if conversation is None:
+        if not conversation_exists(connection, conversation_id):
             return jsonify({"error": "Conversation not found."}), 404
 
         messages = connection.execute(
@@ -388,32 +478,28 @@ def upload_document():
     if uploaded_file is None or not uploaded_file.filename:
         return jsonify({"error": "Choose a PDF or TXT file to upload."}), 400
 
-    filename = secure_filename(uploaded_file.filename)
-    if not filename:
-        return jsonify({"error": "The selected filename is not valid."}), 400
-
-    extension = Path(filename).suffix.lower()
-    if extension not in ALLOWED_EXTENSIONS:
+    filename, extension = _normalize_upload_filename(uploaded_file.filename)
+    if filename is None or extension is None:
         return jsonify({"error": "Only PDF and TXT files are supported."}), 400
 
-    conversation_id = request.form.get("conversation_id")
-    if conversation_id:
-        try:
-            conversation_id = int(conversation_id)
-        except ValueError:
+    raw_conversation_id = (request.form.get("conversation_id") or "").strip()
+    conversation_id = None
+    if raw_conversation_id:
+        conversation_id = parse_conversation_id(raw_conversation_id)
+        if conversation_id is None:
             return jsonify({"error": "Select a valid conversation."}), 400
 
         with database_connection() as connection:
-            conversation = connection.execute(
-                "SELECT id FROM conversations WHERE id = ?",
-                (conversation_id,),
-            ).fetchone()
-        if conversation is None:
-            return jsonify({"error": "Conversation not found."}), 404
+            if not conversation_exists(connection, conversation_id):
+                return jsonify({"error": "Conversation not found."}), 404
 
     UPLOAD_DIRECTORY.mkdir(parents=True, exist_ok=True)
     stored_path = UPLOAD_DIRECTORY / f"{uuid.uuid4().hex}{extension}"
     uploaded_file.save(stored_path)
+    if stored_path.stat().st_size == 0:
+        stored_path.unlink(missing_ok=True)
+        return jsonify({"error": "The uploaded file is empty."}), 400
+
     job_id = uuid.uuid4().hex
 
     try:
@@ -484,14 +570,35 @@ def chat():
     if len(question) > 4000:
         return jsonify({"error": "Messages must be 4,000 characters or fewer."}), 400
 
-    try:
-        conversation_id = int(payload.get("conversation_id"))
-    except (TypeError, ValueError):
+    conversation_id = parse_conversation_id(payload.get("conversation_id"))
+    if conversation_id is None:
         return jsonify({"error": "Select a valid conversation."}), 400
 
     with database_connection() as connection:
+        if not conversation_exists(connection, conversation_id):
+            return jsonify({"error": "Conversation not found."}), 404
+
+    try:
+        answer, sources = answer_question(question)
+    except ConfigurationError as error:
+        return jsonify({"error": str(error)}), 503
+    except Exception:
+        app.logger.exception("Failed to generate answer for conversation %s", conversation_id)
+        return (
+            jsonify(
+                {
+                    "error": (
+                        "Could not generate an answer right now. Verify GROQ_API_KEY "
+                        "and check the server logs, then try again."
+                    )
+                }
+            ),
+            502,
+        )
+
+    with database_connection() as connection:
         conversation = connection.execute(
-            "SELECT id, title FROM conversations WHERE id = ?",
+            "SELECT title FROM conversations WHERE id = ?",
             (conversation_id,),
         ).fetchone()
         if conversation is None:
@@ -504,7 +611,13 @@ def chat():
             """,
             (conversation_id, question),
         )
-
+        cursor = connection.execute(
+            """
+            INSERT INTO messages (conversation_id, role, content, sources)
+            VALUES (?, 'assistant', ?, ?)
+            """,
+            (conversation_id, answer, json.dumps(sources)),
+        )
         if conversation["title"] == "New chat":
             title = question[:48].strip()
             if len(question) > 48:
@@ -526,24 +639,6 @@ def chat():
                 """,
                 (conversation_id,),
             )
-
-    answer, sources = answer_question(question)
-    with database_connection() as connection:
-        cursor = connection.execute(
-            """
-            INSERT INTO messages (conversation_id, role, content, sources)
-            VALUES (?, 'assistant', ?, ?)
-            """,
-            (conversation_id, answer, json.dumps(sources)),
-        )
-        connection.execute(
-            """
-            UPDATE conversations
-            SET updated_at = CURRENT_TIMESTAMP
-            WHERE id = ?
-            """,
-            (conversation_id,),
-        )
         message = connection.execute(
             """
             SELECT id, role, content, sources, created_at
@@ -562,6 +657,24 @@ def upload_too_large(error):
     return jsonify({"error": "Files must be 25 MB or smaller."}), error.code
 
 
+@app.errorhandler(HTTPException)
+def handle_http_exception(error):
+    if request.path.startswith("/api/"):
+        return jsonify({"error": error.description or error.name}), error.code
+    return error
+
+
+@app.errorhandler(Exception)
+def handle_unexpected_exception(error):
+    app.logger.exception("Unhandled error on %s", request.path)
+    if request.path.startswith("/api/"):
+        return jsonify({"error": "An unexpected server error occurred."}), 500
+    return "Internal Server Error", 500
+
+
 if __name__ == "__main__":
-    port = int(os.environ.get("PORT", "5000"))
+    try:
+        port = int(os.environ.get("PORT", "5000"))
+    except ValueError:
+        port = 5000
     app.run(host="0.0.0.0", port=port, debug=False)

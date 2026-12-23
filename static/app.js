@@ -15,9 +15,14 @@ const sidebarScrim = document.getElementById("sidebarScrim");
 const mobileMenuButton = document.getElementById("mobileMenuButton");
 
 let activeConversationId = null;
+let openRequestToken = 0;
 let sending = false;
 let uploading = false;
 let toastTimer;
+
+const UPLOAD_POLL_INTERVAL_MS = 1500;
+const UPLOAD_MAX_WAIT_MS = 10 * 60 * 1000;
+const UPLOAD_MAX_TRANSIENT_ERRORS = 5;
 
 async function requestJson(url, options = {}) {
     const response = await fetch(url, options);
@@ -29,7 +34,9 @@ async function requestJson(url, options = {}) {
     }
 
     if (!response.ok) {
-        throw new Error(data.error || `Request failed (${response.status}).`);
+        const error = new Error(data.error || `Request failed (${response.status}).`);
+        error.status = response.status;
+        throw error;
     }
     return data;
 }
@@ -329,8 +336,29 @@ function uploadWithProgress(formData) {
 }
 
 async function waitForUpload(jobId) {
-    while (true) {
-        const job = await requestJson(`/api/uploads/${encodeURIComponent(jobId)}`);
+    const deadline = Date.now() + UPLOAD_MAX_WAIT_MS;
+    let consecutiveErrors = 0;
+
+    while (Date.now() < deadline) {
+        let job;
+        try {
+            job = await requestJson(`/api/uploads/${encodeURIComponent(jobId)}`);
+            consecutiveErrors = 0;
+        } catch (error) {
+            if (error.status === 404) {
+                throw new Error(
+                    "The upload job was lost (the server may have restarted). Please upload again.",
+                );
+            }
+            consecutiveErrors += 1;
+            if (consecutiveErrors >= UPLOAD_MAX_TRANSIENT_ERRORS) {
+                throw error;
+            }
+            uploadStatus.textContent = "Connection hiccup while checking status. Retrying…";
+            await new Promise((resolve) => window.setTimeout(resolve, UPLOAD_POLL_INTERVAL_MS * 2));
+            continue;
+        }
+
         if (job.status === "completed") {
             return job.result;
         }
@@ -341,24 +369,31 @@ async function waitForUpload(jobId) {
         uploadStatus.textContent = job.status === "queued"
             ? "File received. Waiting for the indexer…"
             : "Extracting and indexing the document…";
-        await new Promise((resolve) => window.setTimeout(resolve, 1500));
+        await new Promise((resolve) => window.setTimeout(resolve, UPLOAD_POLL_INTERVAL_MS));
     }
+
+    throw new Error("Document indexing is taking too long. Please refresh and try again.");
 }
 
 async function openConversation(conversationId) {
-    activeConversationId = Number(conversationId);
+    const targetId = Number(conversationId);
+    const requestToken = ++openRequestToken;
+    activeConversationId = targetId;
     closeSidebar();
     try {
         const history = await requestJson(
-            `/api/conversations/${activeConversationId}/messages`,
+            `/api/conversations/${targetId}/messages`,
         );
+        if (requestToken !== openRequestToken) return;
         resetMessages();
         if (history.length > 0) {
             history.forEach(appendMessage);
         }
         await refreshConversations();
     } catch (error) {
-        showToast(error.message, true);
+        if (requestToken === openRequestToken) {
+            showToast(error.message, true);
+        }
     }
 }
 
@@ -418,6 +453,10 @@ async function sendMessage(text) {
                 content: `I couldn't complete that request. ${error.message}`,
             }).classList.add("error");
         }
+        if (!queryInput.value.trim()) {
+            queryInput.value = text;
+            queryInput.dispatchEvent(new Event("input"));
+        }
         showToast(error.message, true);
     } finally {
         sending = false;
@@ -428,9 +467,11 @@ async function sendMessage(text) {
 
 async function uploadDocument(file) {
     if (!file || uploading) return;
-    const extension = file.name.split(".").pop().toLowerCase();
+    const dotIndex = file.name.lastIndexOf(".");
+    const extension = dotIndex >= 0 ? file.name.slice(dotIndex + 1).toLowerCase() : "";
     if (!["pdf", "txt"].includes(extension)) {
         showToast("Choose a PDF or TXT file.", true);
+        fileInput.value = "";
         return;
     }
 
