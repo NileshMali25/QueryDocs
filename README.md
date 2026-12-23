@@ -88,34 +88,6 @@ python web_app.py
 
 Open `http://127.0.0.1:5000` in your browser.
 
-## Render deployment
 
-This repository includes `render.yaml` and `Procfile` for one-step deployment on Render.
 
-If configuring manually on Render:
 
-- **Build command:**
-  ```text
-  pip install --upgrade pip && pip install -r requirements.txt && python -c "from chromadb.utils.embedding_functions import ONNXMiniLM_L6_V2; ONNXMiniLM_L6_V2()(['warmup'])"
-  ```
-- **Start command:**
-  ```text
-  gunicorn web_app:app --bind 0.0.0.0:$PORT --workers 1 --timeout 300
-  ```
-- **Health check path:** `/health`
-- **Environment variable:** Set `GROQ_API_KEY` in the Render dashboard.
-- Keep **one** Gunicorn worker because the background indexer runs inside the web process.
-
-> Note: On Render's free tier, the filesystem is ephemeral, so uploaded files, ChromaDB vectors, and SQLite chat history reset on redeploy or spin-down restart. Attach a Render persistent disk if you want data to survive restarts.
-
-## Local data
-
-The app keeps runtime data in the project directory:
-
-- `ChromaDB/` — persistent document vectors
-- `uploads/` — app-owned uploaded document copies
-- `chat_history.sqlite3` — conversations, messages, and upload job status
-
-These are local runtime data, not source files, and are excluded by `.gitignore`.
-
-`main.py` is the separate terminal-based prototype (unchanged). If you run `main.py` in a fresh environment, install `langchain`, `langchain-huggingface`, `sentence-transformers`, and `torch` in addition to `requirements.txt`.
